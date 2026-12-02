@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 
 import requests
@@ -20,6 +21,23 @@ from azure.core.exceptions import AzureError, HttpResponseError
 from azure.storage.blob import BlobClient
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+
+def version_key(version) -> tuple:
+    """Converts a version string such as "3.10.0.90010" into a comparable tuple.
+
+    Compares numerically component by component, so "3.10" sorts after "3.9".
+    """
+    return tuple(int(part) for part in re.findall(r"\d+", str(version or "")))
+
+
+def is_older_version(installed, target) -> bool:
+    """Returns True if the installed version is lower than the target version."""
+    installed_key, target_key = version_key(installed), version_key(target)
+    width = max(len(installed_key), len(target_key))
+    installed_key += (0,) * (width - len(installed_key))
+    target_key += (0,) * (width - len(target_key))
+    return installed_key < target_key
 
 
 class IntuneUploaderBase(Processor):
@@ -605,15 +623,15 @@ class IntuneUploaderBase(Processor):
 
         return created_categories
 
-    def get_current_app(self, displayname: str, version: int, odata_type: str) -> tuple:
+    def get_current_app(self, displayname: str, version: str, odata_type: str) -> tuple:
         """Gets the current app from Intune.
 
         Args:
             displayname (str): The display name of the app.
-            version (int): The version of the app.
+            version (str): The version of the app being uploaded.
 
         Returns:
-            tuple: The result of the request and the data returned by the request.
+            tuple: The result ("update" or "current") and the newest matching app from Intune.
         """
 
         matching_apps = self.get_matching_apps(displayname)
@@ -626,21 +644,20 @@ class IntuneUploaderBase(Processor):
         result = None
         data = {}
 
+        for item in request:
+            item["primaryBundleVersion"] = (
+                item.get("primaryBundleVersion") or item.get("buildNumber")
+            )
         if request:
-            for item in request:
-                item_version = (
-                    item.get("primaryBundleVersion")
-                    if item.get("primaryBundleVersion")
-                    else item.get("buildNumber")
-                )
-                if item_version < version:
-                    result = "update"
-                    item["primaryBundleVersion"] = item_version
-                    data = item
-                else:
-                    result = "current"
-                    item["primaryBundleVersion"] = item_version
-                    data = item
+            data = max(
+                request,
+                key=lambda item: version_key(item["primaryBundleVersion"]),
+            )
+            result = (
+                "update"
+                if is_older_version(data["primaryBundleVersion"], version)
+                else "current"
+            )
 
         return result, data
 
